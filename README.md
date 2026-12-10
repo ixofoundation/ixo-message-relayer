@@ -253,6 +253,8 @@ services:
 
 ## API Documentation
 
+The OpenAPI description of the client-side routes (the ones web apps and `@ixo/signx-sdk` call), with the public hosts per network, is in [`docs/openapi.yaml`](docs/openapi.yaml).
+
 ## Login Endpoints
 
 ### POST `/login/create`
