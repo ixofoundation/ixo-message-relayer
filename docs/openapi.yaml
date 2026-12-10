@@ -1,0 +1,960 @@
+openapi: 3.1.0
+info:
+  title: IXO Message Relayer (SignX)
+  version: 1.2.0
+  summary: Relay between a web app and the Impacts X wallet for SignX login, signing and data.
+  description: |
+    The message relayer carries short-lived requests between a web app (the "client") and
+    the Impacts X mobile wallet for SignX: QR-code login, Matrix login handoff, transaction
+    signing sessions and encrypted data handoffs. The client posts a request (or only shows
+    a QR code), the wallet picks it up and answers, and the client polls for the answer.
+    Every record expires after about 2 minutes and is deleted after it is read or by a
+    periodic clean-up.
+
+    Most apps should not call these routes directly: use
+    [`@ixo/signx-sdk`](https://github.com/ixofoundation/ixo-signx), which generates the
+    hashes and nonces, renders the QR code or deeplink and runs the polling. This file
+    documents the routes the SDK calls, for SDK authors and for debugging.
+
+    **Who may use it.** Any web app. The client-side routes described here need no
+    credential and CORS is open to every origin. The wallet-side routes (where the wallet
+    reads requests and posts answers) need a secret held by the IXO wallet and are not
+    part of this reference.
+
+    **How requests are protected.** The client creates a random `hash` (the request id)
+    and a random `secureNonce` that it never shows. The QR code carries `hash` and
+    `secureHash = sha256_hex(hash + secureNonce)`. To read an answer the client must send
+    `secureNonce`; the relayer recomputes the secure hash and refuses a mismatch. Transaction
+    hashes are `sha256_hex` of the JSON of `{address, did, pubkey, timestamp, txBodyHex}`
+    (keys sorted; the v1 route uses the order address, did, pubkey, txBodyHex, timestamp);
+    the relayer recomputes them.
+
+    **Response envelope.** Every route answers with `{"success": true, "data": ...}` or
+    `{"success": false, "code"?: 418, "data": {"message": "..."}}`. A request that fails
+    validation or is not found still gets HTTP `200` or `201` with `success: false`; check
+    `success`, not only the status. `code: 418` means "nothing yet, keep polling". Polling
+    routes (marked below) hold the request open and re-check every 1.5 to 2 seconds for up
+    to 10 or 20 seconds before answering with the last result. Malformed bodies that the
+    handler cannot read give `500`.
+
+    **Limits.** 100 requests per second per client IP (all routes), with the IETF draft
+    `RateLimit-*` headers; over the limit the server answers `429`. Request bodies up to
+    500 MB (JSON or URL-encoded).
+
+    **Networks.** Mainnet, testnet and devnet each have their own relayer; use the one for
+    the network the wallet is on.
+
+    Source: https://github.com/ixofoundation/ixo-message-relayer (src/*/*.controller.ts,
+    src/*/*.service.ts).
+  contact:
+    name: IXO
+    url: https://github.com/ixofoundation/ixo-message-relayer
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: https://signx.ixo.earth
+    description: Mainnet
+  - url: https://signx.testnet.ixo.earth
+    description: Testnet
+  - url: https://signx.devnet.ixo.earth
+    description: Devnet
+security: []
+tags:
+  - name: Login
+    description: SignX login, where the wallet signs the user in to a web app.
+  - name: Matrix
+    description: Matrix login handoff from the wallet to a web app.
+  - name: Transaction
+    description: Transaction signing sessions (v2, used by @ixo/signx-sdk).
+  - name: Transaction v1
+    description: Single-transaction signing (legacy, superseded by v2).
+  - name: Data
+    description: Encrypted data handoff from a web app to the wallet (for example KYC).
+  - name: System
+    description: Liveness check.
+x-ixo:
+  id: ixo-message-relayer
+  category: identity
+  status: live
+  networks:
+    - mainnet
+    - testnet
+    - devnet
+  repo: https://github.com/ixofoundation/ixo-message-relayer
+  mcp: null
+  sdk:
+    - '@ixo/signx-sdk'
+  authGuide: No credential is needed for the client-side routes; use @ixo/signx-sdk, which creates the hashes and nonces each request is checked against.
+x-ixo-omitted:
+  - group: Wallet-side routes (POST /login/create, /matrix/login/create, /transaction/fetch, /transaction/update, /transaction/v2/fetch, /transaction/v2/session, /transaction/v2/update, /data/fetch, /data/update)
+    reason: Called only by the IXO wallet with a secret Authorization value; not available to outside developers.
+  - group: Swagger UI and runtime spec (GET /swagger, GET /swagger-json)
+    reason: Generated at runtime without schemas; this file replaces it.
+  - group: Scheduled clean-up of expired records
+    reason: Internal cron jobs, not HTTP routes.
+paths:
+  /login/fetch:
+    post:
+      operationId: fetchLogin
+      summary: Poll for the wallet's login answer
+      description: |
+        **Polling route.** Waits for the wallet to answer the login request shown in the QR
+        code. Re-checks every 1.5 seconds for up to 10 seconds; answers as soon as the
+        wallet has answered or with `code: 418` when it has not answered yet.
+
+        On success the login record is deleted, so the answer can be read once. Fails
+        with `Invalid request, hash mismatch` when `secureNonce` does not match the
+        `secureHash` the wallet received, and with `Login request expired` after about
+        2 minutes.
+      tags:
+        - Login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HashNonceRequest'
+            example:
+              hash: 4f0c0e6b8d1f2a3c4b5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3
+              secureNonce: 9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b
+      responses:
+        '200':
+          description: The wallet's answer, or an error envelope (`code` 418 while still waiting).
+          headers:
+            RateLimit-Limit:
+              $ref: '#/components/headers/RateLimitLimit'
+            RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimitRemaining'
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/LoginFetchSuccess'
+                  - $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                answered:
+                  value:
+                    success: true
+                    data:
+                      message: Login request fetched successfully
+                      data:
+                        address: ixo1examplexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+                        did: did:ixo:ixo1examplexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+                      success: true
+                waiting:
+                  value:
+                    success: false
+                    code: 418
+                    data:
+                      message: Login request not found
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/ServerError'
+  /matrix/login/fetch:
+    post:
+      operationId: fetchMatrixLogin
+      summary: Poll for the wallet's Matrix login answer
+      description: |
+        **Polling route.** Same flow as `POST /login/fetch` for the Matrix login handoff:
+        re-checks every 1.5 seconds for up to 10 seconds, deletes the record once read, and
+        refuses a `secureNonce` that does not match.
+      tags:
+        - Matrix
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HashNonceRequest'
+            example:
+              hash: 4f0c0e6b8d1f2a3c4b5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3
+              secureNonce: 9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b
+      responses:
+        '200':
+          description: The wallet's answer, or an error envelope (`code` 418 while still waiting).
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/LoginFetchSuccess'
+                  - $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                waiting:
+                  value:
+                    success: false
+                    code: 418
+                    data:
+                      message: Matrix login request not found
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/ServerError'
+  /transaction/v2/create:
+    post:
+      operationId: createTransactionSession
+      summary: Start a transaction signing session
+      description: |
+        Creates a signing session with 1 to 99 transactions for the wallet to sign in order.
+        Writes a short-lived session record; nothing is broadcast to the chain by the
+        relayer (the wallet signs and broadcasts). Not idempotent: posting the same session
+        hash twice fails.
+
+        The relayer recomputes each transaction `hash` from the session's `address`, `did`,
+        `pubkey` and the transaction's `txBodyHex` and `timestamp`, numbers the transactions
+        1..n, and checks `hash == sha256_hex(<hash of transaction 1> + transactions.secureNonce)`.
+        Transaction 1 becomes active and the session is valid for 2 minutes; each wallet
+        answer extends it by 2 minutes.
+      tags:
+        - Transaction
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransactionSessionCreateRequest'
+            example:
+              hash: 1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff000
+              address: ixo1examplexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+              did: did:ixo:ixo1examplexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+              pubkey: 02exampleexampleexampleexampleexampleexampleexampleexampleexam
+              transactions:
+                hash: 1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff000
+                secureNonce: 9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b
+                transactions:
+                  - hash: aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112230
+                    txBodyHex: 0a90010a8d010a1c2f636f736d6f732e62616e6b2e763162657461312e4d736753656e64
+                    timestamp: '2026-12-10T12:00:00.000Z'
+                    sequence: 1
+      responses:
+        '201':
+          description: Session created, or an error envelope (`success` false).
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/ActiveTransactionSuccess'
+                  - $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                created:
+                  value:
+                    success: true
+                    data:
+                      message: Transactions session created successfully
+                      activeTransaction:
+                        hash: aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112230
+                        sequence: 1
+                        validUntil: '2026-12-10T12:02:00.000Z'
+                mismatch:
+                  value:
+                    success: false
+                    data:
+                      message: Invalid request, hash mismatch
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/ServerError'
+  /transaction/v2/add:
+    post:
+      operationId: addTransactionsToSession
+      summary: Add transactions to a session
+      description: |
+        Appends 1 to 99 transactions to an open session (at most 99 in the session in
+        total). They are numbered after the last one. If the last transaction was already
+        answered, the first new one becomes active and the session is extended by 2 minutes.
+
+        Answers `code: 418` when the session is unknown or expired, meaning "start a new
+        session". Requires the session's `secureNonce`.
+      tags:
+        - Transaction
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransactionSessionAddRequest'
+            example:
+              hash: 1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff000
+              secureNonce: 9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b
+              transactions:
+                - hash: bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff001122334450
+                  txBodyHex: 0a90010a8d010a1c2f636f736d6f732e62616e6b2e763162657461312e4d736753656e64
+                  timestamp: '2026-12-10T12:01:00.000Z'
+      responses:
+        '201':
+          description: Transactions added, or an error envelope.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/ActiveTransactionSuccess'
+                  - $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                added:
+                  value:
+                    success: true
+                    data:
+                      message: Transactions added to session successfully
+                      activeTransaction:
+                        hash: aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112230
+                        sequence: 1
+                        validUntil: '2026-12-10T12:02:00.000Z'
+                expired:
+                  value:
+                    success: false
+                    code: 418
+                    data:
+                      message: Transactions session expired
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/ServerError'
+  /transaction/v2/response:
+    post:
+      operationId: fetchTransactionResponse
+      summary: Poll for the wallet's answer to a transaction
+      description: |
+        **Polling route.** Waits for the wallet's answer to one transaction of a session.
+        Re-checks every 2 seconds for up to 20 seconds; `code: 418` means the wallet has not
+        answered yet. `hash` is the transaction hash; `secureNonce` is the session's nonce.
+        The answer includes the next active transaction, if any. Read-only.
+      tags:
+        - Transaction
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HashNonceRequest'
+            example:
+              hash: aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112230
+              secureNonce: 9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b
+      responses:
+        '200':
+          description: The wallet's answer, or an error envelope.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/TransactionResponseSuccess'
+                  - $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                answered:
+                  value:
+                    success: true
+                    data:
+                      message: Transaction request found
+                      data:
+                        transactionHash: 0000000000000000000000000000000000000000000000000000000000000000
+                      success: true
+                      validUntil: '2026-12-10T12:04:00.000Z'
+                waiting:
+                  value:
+                    success: false
+                    code: 418
+                    data:
+                      message: Transaction request does not contain data
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/ServerError'
+  /transaction/v2/next:
+    post:
+      operationId: fetchNextActiveTransaction
+      summary: Poll for the session's active transaction
+      description: |
+        **Polling route.** Returns the transaction the wallet should sign next. Re-checks
+        every 2 seconds for up to 20 seconds; `code: 418` means no transaction is active
+        yet. `hash` is the session hash; `secureNonce` is the session's nonce. Read-only.
+      tags:
+        - Transaction
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HashNonceRequest'
+            example:
+              hash: 1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff000
+              secureNonce: 9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b
+      responses:
+        '200':
+          description: The active transaction, or an error envelope.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/NextActiveTransactionSuccess'
+                  - $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                success: true
+                data:
+                  message: Transaction session active transaction found
+                  success: true
+                  activeTransaction:
+                    hash: bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff001122334450
+                    sequence: 2
+                    validUntil: '2026-12-10T12:04:00.000Z'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/ServerError'
+  /data/create:
+    post:
+      operationId: createDataRequest
+      summary: Hand encrypted data to the wallet
+      description: |
+        Stores an encrypted data blob for the wallet to read, valid for 2 minutes. Posting
+        again with the same `hash` replaces the blob and restarts the 2 minutes. The
+        relayer stores `data` as given; the SDK encrypts it with a key that only travels in
+        the QR code.
+      tags:
+        - Data
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DataCreateRequest'
+            example:
+              hash: 4f0c0e6b8d1f2a3c4b5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3
+              data: U2FsdGVkX1-exampleexampleexampleexampleexample
+              type: kyc
+      responses:
+        '201':
+          description: Stored, or an error envelope.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/MessageSuccess'
+                  - $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                success: true
+                data:
+                  message: Data request created successfully
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/ServerError'
+  /data/response:
+    post:
+      operationId: fetchDataResponse
+      summary: Poll for the wallet's answer to data
+      description: |
+        **Polling route.** Waits for the wallet's answer to a data request. Re-checks every
+        1.5 seconds for up to 10 seconds; `code: 418` means no answer yet. On success the
+        record is deleted, so the answer can be read once.
+      tags:
+        - Data
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HashNonceRequest'
+            example:
+              hash: 4f0c0e6b8d1f2a3c4b5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3
+              secureNonce: 9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b
+      responses:
+        '200':
+          description: The wallet's answer, or an error envelope.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/DataResponseSuccess'
+                  - $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                answered:
+                  value:
+                    success: true
+                    data:
+                      message: Data response fetched successfully
+                      response: Data handled
+                      success: true
+                waiting:
+                  value:
+                    success: false
+                    code: 418
+                    data:
+                      message: No Data response yet
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/ServerError'
+  /transaction/create:
+    post:
+      operationId: createTransactionV1
+      summary: Create a single-transaction request (v1)
+      deprecated: true
+      description: |
+        Legacy single-transaction flow, superseded by `POST /transaction/v2/create`; the
+        current `@ixo/signx-sdk` does not call it. Stores the transaction for the wallet for
+        2 minutes. Posting the same `hash` again replaces it. `hash` must equal
+        `sha256_hex(JSON.stringify({address, did, pubkey, txBodyHex, timestamp}))` in that
+        key order.
+      tags:
+        - Transaction v1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransactionV1CreateRequest'
+            example:
+              hash: aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112230
+              address: ixo1examplexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+              did: did:ixo:ixo1examplexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+              pubkey: 02exampleexampleexampleexampleexampleexampleexampleexampleexam
+              txBodyHex: 0a90010a8d010a1c2f636f736d6f732e62616e6b2e763162657461312e4d736753656e64
+              timestamp: '2026-12-10T12:00:00.000Z'
+      responses:
+        '201':
+          description: Stored, or an error envelope.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/TransactionV1CreateSuccess'
+                  - $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                success: true
+                data:
+                  message: Transaction request created successfully
+                  validUntil: '2026-12-10T12:02:00.000Z'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/ServerError'
+  /transaction/response:
+    post:
+      operationId: fetchTransactionResponseV1
+      summary: Read the wallet's answer (v1)
+      deprecated: true
+      description: |
+        Legacy, superseded by `POST /transaction/v2/response`. Answers once; it does not
+        hold the request open. `code: 418` means the wallet has not answered yet. Needs
+        only the transaction `hash`. Read-only.
+      tags:
+        - Transaction v1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HashRequest'
+            example:
+              hash: aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112230
+      responses:
+        '201':
+          description: The wallet's answer, or an error envelope.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/WalletAnswerSuccess'
+                  - $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                success: false
+                code: 418
+                data:
+                  message: Transaction request does not contain data
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/ServerError'
+  /:
+    get:
+      operationId: getHello
+      summary: Liveness text
+      description: Returns a fixed greeting. Does not touch the database.
+      tags:
+        - System
+      responses:
+        '200':
+          description: The service is up.
+          content:
+            text/html:
+              schema:
+                type: string
+              example: Hello from Ixo Message Relayer!
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+components:
+  headers:
+    RateLimitLimit:
+      description: Requests allowed per 1-second window for this client IP (100).
+      schema:
+        type: integer
+        example: 100
+    RateLimitRemaining:
+      description: Requests left in the current window.
+      schema:
+        type: integer
+        example: 99
+  responses:
+    TooManyRequests:
+      description: More than 100 requests in one second from this IP.
+      content:
+        text/html:
+          schema:
+            type: string
+          example: Too many requests from this IP, please try again after 1 second
+    ServerError:
+      description: The body could not be processed (for example a missing nested object) or the database failed.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ServerError'
+          example:
+            statusCode: 500
+            message: Internal server error
+  schemas:
+    Hex64:
+      type: string
+      minLength: 1
+      description: |
+        Request id or hash. The SDK sends 64 lowercase hex characters (a random 32-byte id or
+        a sha256 output); the relayer does not check the format, only that it is present and,
+        for transaction and session hashes, that it matches the recomputed hash.
+    ErrorEnvelope:
+      type: object
+      description: |
+        Shared error shape. `code` is present only as 418, meaning "not yet, keep polling"
+        (or, on `/transaction/v2/add`, "session gone, start a new one").
+      required:
+        - success
+        - data
+      properties:
+        success:
+          type: boolean
+          const: false
+        code:
+          type: integer
+          const: 418
+        data:
+          type: object
+          required:
+            - message
+          properties:
+            message:
+              type: string
+    ServerError:
+      type: object
+      description: NestJS default body for an unhandled error.
+      required:
+        - statusCode
+        - message
+      properties:
+        statusCode:
+          type: integer
+          const: 500
+        message:
+          type: string
+    WalletAnswer:
+      description: |
+        JSON value the wallet stored as its answer (for login: the account details the
+        wallet shares; for transactions: the broadcast result or an error). The relayer
+        does not validate it, so any JSON value is possible.
+    HashRequest:
+      type: object
+      required:
+        - hash
+      properties:
+        hash:
+          $ref: '#/components/schemas/Hex64'
+    HashNonceRequest:
+      type: object
+      required:
+        - hash
+        - secureNonce
+      properties:
+        hash:
+          $ref: '#/components/schemas/Hex64'
+        secureNonce:
+          type: string
+          description: The random nonce the client kept secret; `sha256_hex(hash + secureNonce)` must match the secure hash.
+    TransactionItem:
+      type: object
+      required:
+        - hash
+        - txBodyHex
+        - timestamp
+      properties:
+        hash:
+          $ref: '#/components/schemas/Hex64'
+        txBodyHex:
+          type: string
+          description: Hex-encoded protobuf `TxBody` for the wallet to sign.
+        timestamp:
+          type: string
+          format: date-time
+        sequence:
+          type: integer
+          minimum: 1
+          description: Optional; the relayer assigns its own sequence numbers.
+    TransactionSessionCreateRequest:
+      type: object
+      required:
+        - hash
+        - address
+        - did
+        - pubkey
+        - transactions
+      properties:
+        hash:
+          $ref: '#/components/schemas/Hex64'
+        address:
+          type: string
+          description: The signer's IXO account address (bech32, `ixo1...`).
+        did:
+          type: string
+          description: The signer's DID.
+        pubkey:
+          type: string
+          description: The signer's public key as the SDK provides it.
+        transactions:
+          type: object
+          required:
+            - secureNonce
+            - transactions
+          properties:
+            hash:
+              $ref: '#/components/schemas/Hex64'
+            secureNonce:
+              type: string
+            transactions:
+              type: array
+              minItems: 1
+              maxItems: 99
+              items:
+                $ref: '#/components/schemas/TransactionItem'
+    TransactionSessionAddRequest:
+      type: object
+      required:
+        - hash
+        - secureNonce
+        - transactions
+      properties:
+        hash:
+          $ref: '#/components/schemas/Hex64'
+        secureNonce:
+          type: string
+        transactions:
+          type: array
+          minItems: 1
+          maxItems: 99
+          items:
+            $ref: '#/components/schemas/TransactionItem'
+    TransactionV1CreateRequest:
+      type: object
+      required:
+        - hash
+        - address
+        - did
+        - pubkey
+        - txBodyHex
+        - timestamp
+      properties:
+        hash:
+          $ref: '#/components/schemas/Hex64'
+        address:
+          type: string
+        did:
+          type: string
+        pubkey:
+          type: string
+        txBodyHex:
+          type: string
+          description: Hex-encoded protobuf `TxBody`.
+        timestamp:
+          type: string
+          format: date-time
+    DataCreateRequest:
+      type: object
+      required:
+        - hash
+        - data
+        - type
+      properties:
+        hash:
+          $ref: '#/components/schemas/Hex64'
+        data:
+          type: string
+          description: The encrypted payload.
+        type:
+          type: string
+          description: What the wallet should do with the data, for example `kyc`.
+    ActiveTransaction:
+      type: object
+      required:
+        - hash
+        - sequence
+        - validUntil
+      properties:
+        hash:
+          $ref: '#/components/schemas/Hex64'
+        sequence:
+          type: integer
+          minimum: 1
+        validUntil:
+          type:
+            - string
+            - 'null'
+          format: date-time
+    MessageSuccess:
+      type: object
+      required:
+        - success
+        - data
+      properties:
+        success:
+          type: boolean
+          const: true
+        data:
+          type: object
+          required:
+            - message
+          properties:
+            message:
+              type: string
+    ActiveTransactionSuccess:
+      type: object
+      required:
+        - success
+        - data
+      properties:
+        success:
+          type: boolean
+          const: true
+        data:
+          type: object
+          required:
+            - message
+            - activeTransaction
+          properties:
+            message:
+              type: string
+            activeTransaction:
+              $ref: '#/components/schemas/ActiveTransaction'
+    NextActiveTransactionSuccess:
+      type: object
+      required:
+        - success
+        - data
+      properties:
+        success:
+          type: boolean
+          const: true
+        data:
+          type: object
+          required:
+            - message
+            - success
+            - activeTransaction
+          properties:
+            message:
+              type: string
+            success:
+              type: boolean
+              const: true
+            activeTransaction:
+              $ref: '#/components/schemas/ActiveTransaction'
+    WalletAnswerSuccess:
+      type: object
+      required:
+        - success
+        - data
+      properties:
+        success:
+          type: boolean
+          const: true
+        data:
+          type: object
+          required:
+            - message
+            - data
+            - success
+          properties:
+            message:
+              type: string
+            data:
+              $ref: '#/components/schemas/WalletAnswer'
+            success:
+              type: boolean
+              description: Whether the wallet completed the request (false when the user rejected it or it failed).
+    LoginFetchSuccess:
+      $ref: '#/components/schemas/WalletAnswerSuccess'
+    TransactionResponseSuccess:
+      type: object
+      required:
+        - success
+        - data
+      properties:
+        success:
+          type: boolean
+          const: true
+        data:
+          type: object
+          required:
+            - message
+            - data
+            - success
+            - validUntil
+          properties:
+            message:
+              type: string
+            data:
+              $ref: '#/components/schemas/WalletAnswer'
+            success:
+              type: boolean
+            validUntil:
+              type: string
+              format: date-time
+              description: When the session expires.
+            activeTransaction:
+              $ref: '#/components/schemas/ActiveTransaction'
+    TransactionV1CreateSuccess:
+      type: object
+      required:
+        - success
+        - data
+      properties:
+        success:
+          type: boolean
+          const: true
+        data:
+          type: object
+          required:
+            - message
+            - validUntil
+          properties:
+            message:
+              type: string
+            validUntil:
+              type: string
+              format: date-time
+    DataResponseSuccess:
+      type: object
+      required:
+        - success
+        - data
+      properties:
+        success:
+          type: boolean
+          const: true
+        data:
+          type: object
+          required:
+            - message
+            - response
+            - success
+          properties:
+            message:
+              type: string
+            response:
+              $ref: '#/components/schemas/WalletAnswer'
+            success:
+              type: boolean
